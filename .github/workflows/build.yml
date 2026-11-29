@@ -528,6 +528,7 @@ jobs:
           pattern: netbird-feed-*
           path: artifacts
           merge-multiple: true
+
       - name: Verify and aggregate package architectures
         shell: bash
         env:
@@ -536,8 +537,20 @@ jobs:
           set -euo pipefail
 
           EXPECTED_BUILDS="${{ needs.discover.outputs.count }}"
+
+          # upload-artifact strips matrix-output from the uploaded paths.
+          # Therefore downloaded architecture directories are directly
+          # inside artifacts/.
+          if [ ! -d artifacts ]; then
+            echo "ERROR: Downloaded artifacts directory does not exist."
+            exit 1
+          fi
+
           mapfile -t REQUESTED_ARCHES < <(
-            find artifacts/matrix-output -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+            find artifacts -mindepth 1 -maxdepth 1 -type d \
+              ! -name release \
+              ! -name feed \
+              -printf '%f\n' | sort
           )
 
           echo "Expected SDK builds: ${EXPECTED_BUILDS}"
@@ -545,36 +558,44 @@ jobs:
 
           if [ "${#REQUESTED_ARCHES[@]}" -ne "$EXPECTED_BUILDS" ]; then
             echo "ERROR: Missing one or more SDK build artifacts."
-            printf 'Downloaded selectors:\n'
-            printf ' - %s\n' "${REQUESTED_ARCHES[@]}"
-            find artifacts -type f -print | sort
+            echo "Downloaded artifact structure:"
+            find artifacts -maxdepth 5 -print | sort
             exit 1
           fi
 
-          # Aggregate by the package architecture reported by each SDK.
-          # Several SDK selectors may legitimately map to one APK architecture.
           mkdir -p artifacts/release artifacts/feed
+
           declare -A SEEN_ARCHES=()
           UNIQUE_COUNT=0
 
           for REQUESTED_ARCH in "${REQUESTED_ARCHES[@]}"; do
-            ROOT="artifacts/matrix-output/${REQUESTED_ARCH}"
+            ROOT="artifacts/${REQUESTED_ARCH}"
             MAP_FILE="${ROOT}/metadata/package-arch.txt"
 
             if [ ! -s "$MAP_FILE" ]; then
               echo "ERROR: Missing package architecture mapping for ${REQUESTED_ARCH}."
+              find "$ROOT" -type f -print | sort || true
               exit 1
             fi
 
             PACKAGE_ARCH="$(tr -d '\r\n' < "$MAP_FILE")"
+
             if [ -z "$PACKAGE_ARCH" ]; then
               echo "ERROR: Empty package architecture mapping for ${REQUESTED_ARCH}."
               exit 1
             fi
 
             SOURCE_FEED="${ROOT}/feed/${PACKAGE_ARCH}"
+
+            if [ ! -d "$SOURCE_FEED" ]; then
+              echo "ERROR: Missing feed directory: ${SOURCE_FEED}"
+              find "$ROOT" -type f -print | sort || true
+              exit 1
+            fi
+
             mapfile -t PACKAGES < <(
-              find "$SOURCE_FEED" -maxdepth 1 -type f -name 'netbird-*.apk' -print | sort
+              find "$SOURCE_FEED" -maxdepth 1 -type f \
+                -name 'netbird-*.apk' -print | sort
             )
 
             if [ "${#PACKAGES[@]}" -ne 1 ] || \
@@ -587,16 +608,20 @@ jobs:
 
             PACKAGE="${PACKAGES[0]}"
             RELEASE_PACKAGE="${ROOT}/release/netbird-${VERSION}-${REQUESTED_ARCH}.apk"
-            if [ ! -s "$RELEASE_PACKAGE" ] || ! cmp -s "$PACKAGE" "$RELEASE_PACKAGE"; then
+
+            if [ ! -s "$RELEASE_PACKAGE" ] || \
+               ! cmp -s "$PACKAGE" "$RELEASE_PACKAGE"; then
               echo "ERROR: Release APK does not match feed APK for ${REQUESTED_ARCH}."
               exit 1
             fi
 
             if [[ -n "${SEEN_ARCHES[$PACKAGE_ARCH]+x}" ]]; then
               EXISTING="artifacts/feed/${PACKAGE_ARCH}"
-              EXISTING_APK="$(find "$EXISTING" -maxdepth 1 -type f -name 'netbird-*.apk' -print -quit)"
+              EXISTING_APK="$(find "$EXISTING" -maxdepth 1 \
+                -type f -name 'netbird-*.apk' -print -quit)"
 
-              if ! cmp -s "$PACKAGE" "$EXISTING_APK" || \
+              if [ -z "$EXISTING_APK" ] || \
+                 ! cmp -s "$PACKAGE" "$EXISTING_APK" || \
                  ! cmp -s "${SOURCE_FEED}/packages.adb" "${EXISTING}/packages.adb"; then
                 echo "ERROR: SDK selectors map to ${PACKAGE_ARCH}, but produced different APK/index contents."
                 echo "Conflicting selector: ${REQUESTED_ARCH}"
@@ -609,19 +634,29 @@ jobs:
 
             SEEN_ARCHES["$PACKAGE_ARCH"]="$REQUESTED_ARCH"
             UNIQUE_COUNT=$((UNIQUE_COUNT + 1))
+
             mkdir -p "artifacts/feed/${PACKAGE_ARCH}"
+
             cp "$PACKAGE" "artifacts/feed/${PACKAGE_ARCH}/"
-            cp "${SOURCE_FEED}/packages.adb" "artifacts/feed/${PACKAGE_ARCH}/packages.adb"
-            cp "${SOURCE_FEED}/netbird-feed.pub.pem" "artifacts/feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
-            cp "$PACKAGE" "artifacts/release/netbird-${VERSION}-${PACKAGE_ARCH}.apk"
+            cp "${SOURCE_FEED}/packages.adb" \
+              "artifacts/feed/${PACKAGE_ARCH}/packages.adb"
+            cp "${SOURCE_FEED}/netbird-feed.pub.pem" \
+              "artifacts/feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
+
+            cp "$PACKAGE" \
+              "artifacts/release/netbird-${VERSION}-${PACKAGE_ARCH}.apk"
           done
 
           mapfile -t ACTUAL_ARCHES < <(
-            find artifacts/feed -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+            find artifacts/feed -mindepth 1 -maxdepth 1 \
+              -type d -printf '%f\n' | sort
           )
 
-          FOUND_APKS="$(find artifacts/release -maxdepth 1 -type f -name '*.apk' | wc -l)"
-          if [ "${#ACTUAL_ARCHES[@]}" -ne "$UNIQUE_COUNT" ] || [ "$FOUND_APKS" -ne "$UNIQUE_COUNT" ]; then
+          FOUND_APKS="$(find artifacts/release -maxdepth 1 \
+            -type f -name '*.apk' | wc -l)"
+
+          if [ "${#ACTUAL_ARCHES[@]}" -ne "$UNIQUE_COUNT" ] || \
+             [ "$FOUND_APKS" -ne "$UNIQUE_COUNT" ]; then
             echo "ERROR: Aggregated APK/feed counts do not match unique package architectures."
             echo "Unique architectures: ${UNIQUE_COUNT}"
             echo "Feed directories: ${#ACTUAL_ARCHES[@]}"
@@ -632,10 +667,19 @@ jobs:
           for ARCH in "${ACTUAL_ARCHES[@]}"; do
             test -s "artifacts/feed/${ARCH}/packages.adb"
             test -s "artifacts/feed/${ARCH}/netbird-feed.pub.pem"
-            test "$(find "artifacts/feed/${ARCH}" -maxdepth 1 -type f -name 'netbird-*.apk' | wc -l)" -eq 1
+
+            APK_COUNT="$(find "artifacts/feed/${ARCH}" \
+              -maxdepth 1 -type f -name 'netbird-*.apk' | wc -l)"
+
+            if [ "$APK_COUNT" -ne 1 ]; then
+              echo "ERROR: Expected exactly one APK for ${ARCH}."
+              exit 1
+            fi
           done
 
-          echo "All ${EXPECTED_BUILDS} SDK builds were verified; ${UNIQUE_COUNT} unique package architectures will be published."
+          echo "All ${EXPECTED_BUILDS} SDK builds were verified."
+          echo "${UNIQUE_COUNT} unique package architectures will be published."
+
       - name: Prepare release public key
         shell: bash
         run: |
