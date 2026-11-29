@@ -1,0 +1,747 @@
+name: Build NetBird
+'on':
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  OPENWRT_VERSION: 25.12.6
+  CONTAINER: ghcr.io/openwrt/sdk
+  FEED_BRANCH: gh-pages
+  FEED_ROOT: 25.12
+jobs:
+  check:
+    name: Check NetBird release
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+    outputs:
+      build: '${{ steps.check.outputs.build }}'
+      version: '${{ steps.check.outputs.version }}'
+      tag: '${{ steps.check.outputs.tag }}'
+      hash: '${{ steps.check.outputs.hash }}'
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+            if [[ -n "${HOME:-}" ]]; then
+                echo "::add-mask::$HOME"
+            fi
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - name: Check runner
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          command -v docker >/dev/null || {
+            echo "ERROR: Docker is required"
+            exit 1
+          }
+
+          docker info >/dev/null 2>&1 || {
+            echo "ERROR: Docker daemon is not accessible by the runner user"
+            exit 1
+          }
+
+          command -v curl >/dev/null || {
+            echo "ERROR: curl is required"
+            exit 1
+          }
+
+          command -v jq >/dev/null || {
+            echo "ERROR: jq is required"
+            exit 1
+          }
+
+          command -v git >/dev/null || {
+            echo "ERROR: git is required"
+            exit 1
+          }
+
+          echo "Runner:"
+          uname -a
+
+          echo
+          echo "Docker:"
+          docker version --format '{{.Server.Version}}'
+      - name: Check latest stable NetBird release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          echo "Checking latest stable NetBird release..."
+          RELEASE_JSON="$(curl -fsSL --retry 5 --retry-delay 2 \
+            -H 'Accept: application/vnd.github+json' \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            https://api.github.com/repos/netbirdio/netbird/releases/latest)"
+
+          UPSTREAM_TAG="$(jq -er '.tag_name' <<< "$RELEASE_JSON")"
+          if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ]; then
+            echo "ERROR: Could not determine latest NetBird release"
+            exit 1
+          fi
+
+          if ! [[ "$UPSTREAM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Unexpected NetBird stable release tag: $UPSTREAM_TAG"
+            exit 1
+          fi
+
+          UPSTREAM_VERSION="${UPSTREAM_TAG#v}"
+          echo "Latest stable NetBird release: $UPSTREAM_TAG"
+
+          CURRENT_TAG="$(curl -fsSL --retry 5 --retry-delay 2 \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" |
+            jq -r '.tag_name // ""')"
+
+          BUILD=false
+          if [ -z "$CURRENT_TAG" ]; then
+            BUILD=true
+            echo "No previous stable package release found; initial build is required."
+          else
+            CURRENT_VERSION="${CURRENT_TAG#v}"
+            if ! [[ "$CURRENT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "ERROR: Unexpected latest package release tag: $CURRENT_TAG"
+              exit 1
+            fi
+
+            echo "Latest package release: $CURRENT_TAG"
+            if [ "$(printf '%s\n%s\n' "$CURRENT_VERSION" "$UPSTREAM_VERSION" | sort -V | tail -n1)" = "$UPSTREAM_VERSION" ] \
+              && [ "$CURRENT_VERSION" != "$UPSTREAM_VERSION" ]; then
+              BUILD=true
+              echo "New NetBird version detected: $CURRENT_VERSION -> $UPSTREAM_VERSION"
+            else
+              echo "Published package release is already at $CURRENT_VERSION or newer."
+            fi
+          fi
+
+          # Do not automatically downgrade a manually maintained newer package.
+          MAKEFILE_VERSION="$(sed -n 's/^PKG_VERSION:=//p' netbird/Makefile | head -n1 || true)"
+          if [ -n "$MAKEFILE_VERSION" ] && \
+             [ "$(printf '%s\n%s\n' "$UPSTREAM_VERSION" "$MAKEFILE_VERSION" | sort -V | tail -n1)" = "$MAKEFILE_VERSION" ] && \
+             [ "$MAKEFILE_VERSION" != "$UPSTREAM_VERSION" ]; then
+            echo "WARNING: Makefile version $MAKEFILE_VERSION is newer than upstream $UPSTREAM_VERSION."
+            BUILD=false
+          fi
+
+          {
+            echo "build=$BUILD"
+            echo "version=$UPSTREAM_VERSION"
+            echo "tag=$UPSTREAM_TAG"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$BUILD" = true ]; then
+            SOURCE_URL="https://codeload.github.com/netbirdio/netbird/tar.gz/${UPSTREAM_TAG}"
+            TMP="$(mktemp)"
+            trap 'rm -f "$TMP"' EXIT
+            curl -fsSL --retry 5 --retry-delay 2 "$SOURCE_URL" -o "$TMP"
+            HASH="$(sha256sum "$TMP" | awk '{print $1}')"
+            echo "Source SHA256: $HASH"
+            echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          fi
+  update-makefile:
+    name: Update and commit NetBird package metadata
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+            if [[ -n "${HOME:-}" ]]; then
+                echo "::add-mask::$HOME"
+            fi
+
+      - name: Checkout workflow branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Update NetBird Makefile
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+          HASH: ${{ needs.check.outputs.hash }}
+        run: |
+          set -euo pipefail
+
+          test -n "$VERSION"
+          test -n "$TAG"
+          test -n "$HASH"
+          test -f netbird/Makefile
+
+          sed -i -E \
+            "s/^PKG_VERSION:=.*/PKG_VERSION:=${VERSION}/" \
+            netbird/Makefile
+
+          sed -i -E \
+            "s#^PKG_SOURCE_URL:=.*#PKG_SOURCE_URL:=https://codeload.github.com/netbirdio/netbird/tar.gz/${TAG}?#" \
+            netbird/Makefile
+
+          sed -i -E \
+            "s/^PKG_HASH:=.*/PKG_HASH:=${HASH}/" \
+            netbird/Makefile
+
+          grep -E '^PKG_(NAME|VERSION|RELEASE|SOURCE_URL|HASH):' netbird/Makefile
+          git diff --check
+
+          if git diff --quiet -- netbird/Makefile; then
+            echo "NetBird Makefile already matches ${VERSION}; no commit needed."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add netbird/Makefile
+          git commit -m "Update NetBird to ${VERSION}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+  discover:
+    name: Discover OpenWrt 25.12 architectures
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+    outputs:
+      matrix: '${{ steps.arch.outputs.matrix }}'
+      count: '${{ steps.arch.outputs.count }}'
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+            if [[ -n "${HOME:-}" ]]; then
+                echo "::add-mask::$HOME"
+            fi
+
+      - name: Discover supported package architectures
+        id: arch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          INDEX_URL="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/packages/"
+          INDEX="$(curl -fsSL --retry 5 --retry-delay 2 "$INDEX_URL")"
+
+          mapfile -t PUBLISHED < <(
+            grep -oE 'href="[A-Za-z0-9_.+-]+/"' <<< "$INDEX" |
+              cut -d '"' -f 2 |
+              sed 's#/$##' |
+              grep -Ev '^(all|noarch)$' |
+              sort -u
+          )
+
+          # Match OpenWrt 25.12 packages/lang/golang/golang-values.mk:
+          # GO_ARCH_DEPENDS: aarch64, arm, i386, i686, loongarch64,
+          # mips, mips64, mips64el, mipsel, riscv64 and x86_64.
+          # This deliberately excludes armeb_xscale and other non-Go targets.
+          SUPPORTED=()
+          for ARCH in "${PUBLISHED[@]}"; do
+            case "$ARCH" in
+              aarch64_*|arm_*|i386_*|i686_*|loongarch64_*|mips_*|mips64_*|mips64el_*|mipsel_*|riscv64_*|x86_64)
+                SUPPORTED+=("$ARCH")
+                ;;
+              *)
+                echo "Skipping ${ARCH}: not listed in OpenWrt 25.12 GO_ARCH_DEPENDS"
+                ;;
+            esac
+          done
+
+          if [ "${#SUPPORTED[@]}" -eq 0 ]; then
+            echo "ERROR: No NetBird-compatible OpenWrt architectures found at $INDEX_URL"
+            exit 1
+          fi
+
+          MATRIX="$(
+            printf '%s\n' "${SUPPORTED[@]}" |
+              jq -R -s -c \
+                'split("\n") | map(select(length > 0)) | {arch: .}'
+          )"
+
+          COUNT="${#SUPPORTED[@]}"
+
+          echo "Architectures ($COUNT):"
+          printf ' - %s\n' "${SUPPORTED[@]}"
+
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+  build:
+    name: 'Build ${{ matrix.arch }}'
+    needs:
+      - check
+      - discover
+      - update-makefile
+    if: needs.check.outputs.build == 'true'
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: '${{ fromJSON(needs.discover.outputs.matrix).arch }}'
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+            if [[ -n "${HOME:-}" ]]; then
+                echo "::add-mask::$HOME"
+            fi
+
+      - name: Check runner
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          command -v docker >/dev/null || {
+            echo "ERROR: Docker is required"
+            exit 1
+          }
+
+          docker info >/dev/null 2>&1 || {
+            echo "ERROR: Docker daemon is not accessible"
+            exit 1
+          }
+
+          command -v curl >/dev/null || {
+            echo "ERROR: curl is required"
+            exit 1
+          }
+
+          command -v git >/dev/null || {
+            echo "ERROR: git is required"
+            exit 1
+          }
+
+          command -v openssl >/dev/null || {
+            echo "ERROR: openssl is required"
+            exit 1
+          }
+      - name: Checkout updated package branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+      - name: Verify package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f netbird/Makefile
+          test -f netbird/files/netbird.init
+
+          grep '^PKG_NAME:=' netbird/Makefile
+          grep '^PKG_VERSION:=' netbird/Makefile
+          grep '^PKG_RELEASE:=' netbird/Makefile
+          grep '^PKG_HASH:=' netbird/Makefile
+      - name: Prepare clean SDK artifact directories
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Self-hosted runners reuse the workspace. Never reuse output from
+          # an earlier architecture or workflow attempt.
+          rm -rf artifacts release feed
+          mkdir -p artifacts release feed
+
+          echo "Workspace: ${GITHUB_WORKSPACE}"
+          echo "Requested package architecture: ${{ matrix.arch }}"
+          echo "Clean SDK output directory prepared."
+
+      # openwrt/gh-action-sdk already configures BuildKit cache-to/cache-from
+      # with type=gha, mode=max and a scope containing CONTAINER + ARCH.
+      # This caches the SDK wrapper image layers separately per architecture.
+      # The action still runs setup.sh and the package build inside docker run.
+      - name: Build NetBird and signed packages.adb
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: '${{ matrix.arch }}-${{ env.OPENWRT_VERSION }}'
+          FEEDNAME: action
+          PACKAGES: netbird
+          INDEX: 1
+          PRIVATE_KEY: '${{ secrets.APK_SIGNING_KEY }}'
+          NO_REFRESH_CHECK: 1
+          NO_SHFMT_CHECK: 1
+          BUILD_LOG: 1
+          V: s
+          ARTIFACTS_DIR: '${{ github.workspace }}/artifacts'
+          FEED_DIR: '${{ github.workspace }}'
+      - name: Collect package and signed index
+        shell: bash
+        env:
+          REQUESTED_ARCH: '${{ matrix.arch }}'
+          VERSION: '${{ needs.check.outputs.version }}'
+          APK_SIGNING_KEY: '${{ secrets.APK_SIGNING_KEY }}'
+        run: |
+          set -euo pipefail
+
+          PACKAGES_ROOT="${GITHUB_WORKSPACE}/artifacts/bin/packages"
+          echo "Requested SDK architecture: ${REQUESTED_ARCH}"
+          echo "Actual package architecture directories:"
+
+          if [ ! -d "$PACKAGES_ROOT" ]; then
+            echo "ERROR: SDK did not create artifacts/bin/packages"
+            find "${GITHUB_WORKSPACE}/artifacts" -maxdepth 7 -print 2>/dev/null | sort || true
+            exit 1
+          fi
+
+          mapfile -t PACKAGE_ARCH_DIRS < <(
+            find "$PACKAGES_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+          )
+
+          printf ' - %s\n' "${PACKAGE_ARCH_DIRS[@]}"
+
+          if [ "${#PACKAGE_ARCH_DIRS[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly one package architecture from this SDK build; got ${#PACKAGE_ARCH_DIRS[@]}."
+            exit 1
+          fi
+
+          PACKAGE_ARCH="${PACKAGE_ARCH_DIRS[0]}"
+          OUTPUT_ROOT="${PACKAGES_ROOT}/${PACKAGE_ARCH}"
+
+          mapfile -t PACKAGES < <(
+            find "$OUTPUT_ROOT" -type f -name 'netbird-*.apk' -print | sort
+          )
+
+          if [ "${#PACKAGES[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly one NetBird APK for ${PACKAGE_ARCH}; got ${#PACKAGES[@]}."
+            find "$OUTPUT_ROOT" -type f -print | sort || true
+            echo "=== NetBird compile logs ==="
+            for LOG in \
+              "${GITHUB_WORKSPACE}/artifacts/logs/package/feeds/action/netbird/check-download.txt" \
+              "${GITHUB_WORKSPACE}/artifacts/logs/package/feeds/action/netbird/check-compile.txt" \
+              "${GITHUB_WORKSPACE}/artifacts/logs/package/feeds/action/netbird/compile.txt"; do
+              if [ -s "$LOG" ]; then
+                echo "===== $LOG ====="
+                tail -n 200 "$LOG"
+              fi
+            done
+            exit 1
+          fi
+
+          PACKAGE="${PACKAGES[0]}"
+          INDEX="$(dirname "$PACKAGE")/packages.adb"
+
+          if [ ! -s "$INDEX" ]; then
+            INDEX="$(find "$OUTPUT_ROOT" -type f -name 'packages.adb' -print -quit)"
+          fi
+
+          if [ -z "$INDEX" ] || [ ! -s "$INDEX" ]; then
+            echo "ERROR: Signed packages.adb was not generated for ${PACKAGE_ARCH}."
+            find "$OUTPUT_ROOT" -type f -print | sort || true
+            exit 1
+          fi
+
+          if [ -z "${APK_SIGNING_KEY:-}" ]; then
+            echo "ERROR: APK_SIGNING_KEY secret is empty."
+            exit 1
+          fi
+
+          mkdir -p release "feed/${PACKAGE_ARCH}" metadata
+
+          cp "$PACKAGE" "release/netbird-${VERSION}-${PACKAGE_ARCH}.apk"
+          cp "$PACKAGE" "feed/${PACKAGE_ARCH}/"
+          cp "$INDEX" "feed/${PACKAGE_ARCH}/packages.adb"
+
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s' "$APK_SIGNING_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          openssl pkey -in "$KEY_FILE" -pubout \
+            -out "feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
+
+          # This mapping lets the release job verify that every matrix entry
+          # produced one unique package architecture, even when SDK naming
+          # differs from the package repository's architecture identifier.
+          printf '%s\n' "$PACKAGE_ARCH" > "metadata/${REQUESTED_ARCH}.txt"
+
+          echo "Requested SDK architecture: ${REQUESTED_ARCH}"
+          echo "Actual APK architecture:    ${PACKAGE_ARCH}"
+          echo "Collected package:          ${PACKAGE}"
+          echo "Collected index:            ${INDEX}"
+          ls -lh \
+            "release/netbird-${VERSION}-${PACKAGE_ARCH}.apk" \
+            "feed/${PACKAGE_ARCH}/packages.adb" \
+            "feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 'netbird-feed-${{ matrix.arch }}'
+          path: |
+            release/*.apk
+            feed/**
+            metadata/*.txt
+          if-no-files-found: error
+          retention-days: 7
+  release:
+    name: Create Release and publish APK feed
+    needs:
+      - check
+      - discover
+      - build
+    if: needs.check.outputs.build == 'true'
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+    steps:
+      - name: Mask runner home path
+        shell: bash
+        run: |
+            if [[ -n "${HOME:-}" ]]; then
+                echo "::add-mask::$HOME"
+            fi
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: netbird-feed-*
+          path: artifacts
+          merge-multiple: true
+      - name: Verify all architecture builds
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXPECTED="${{ needs.discover.outputs.count }}"
+          FOUND_APKS="$(find artifacts/release -maxdepth 1 -type f -name '*.apk' | wc -l)"
+          FOUND_MAPS="$(find artifacts/metadata -maxdepth 1 -type f -name '*.txt' | wc -l)"
+
+          echo "Expected matrix builds: $EXPECTED"
+          echo "Collected APK files:    $FOUND_APKS"
+          echo "Architecture mappings:  $FOUND_MAPS"
+
+          if [ "$FOUND_APKS" -ne "$EXPECTED" ] || [ "$FOUND_MAPS" -ne "$EXPECTED" ]; then
+            echo "ERROR: One or more matrix builds did not produce a package."
+            find artifacts -type f -print | sort
+            exit 1
+          fi
+
+          mapfile -t ACTUAL_ARCHES < <(
+            find artifacts/feed -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+          )
+
+          if [ "${#ACTUAL_ARCHES[@]}" -ne "$EXPECTED" ]; then
+            echo "ERROR: Actual package architectures are missing or duplicated."
+            printf 'Actual architecture directories: %s\n' "${#ACTUAL_ARCHES[@]}"
+            printf ' - %s\n' "${ACTUAL_ARCHES[@]}"
+            exit 1
+          fi
+
+          # Detect two SDK selectors resolving to the same package architecture.
+          sort artifacts/metadata/*.txt | uniq -d > /tmp/duplicate-arches.txt
+          if [ -s /tmp/duplicate-arches.txt ]; then
+            echo "ERROR: Multiple SDK builds resolved to the same package architecture:"
+            cat /tmp/duplicate-arches.txt
+            exit 1
+          fi
+
+          for ARCH in "${ACTUAL_ARCHES[@]}"; do
+            test -s "artifacts/feed/${ARCH}/packages.adb"
+            test -s "artifacts/feed/${ARCH}/netbird-feed.pub.pem"
+
+            COUNT="$(find "artifacts/feed/${ARCH}" -maxdepth 1 -type f -name 'netbird-*.apk' | wc -l)"
+            if [ "$COUNT" -ne 1 ]; then
+              echo "ERROR: Expected one NetBird APK in feed/${ARCH}; found ${COUNT}."
+              exit 1
+            fi
+          done
+
+          echo "All ${EXPECTED} SDK builds produced unique, indexed APK feeds."
+      - name: Prepare release public key
+        shell: bash
+        run: |
+          set -euo pipefail
+          FIRST_ARCH="$(find artifacts/feed -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | head -n1)"
+          test -n "$FIRST_ARCH"
+          mkdir -p artifacts/release
+          install -m 0644 \
+            "artifacts/feed/${FIRST_ARCH}/netbird-feed.pub.pem" \
+            "artifacts/release/netbird-feed.pub.pem"
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: '${{ needs.check.outputs.tag }}'
+          name: 'NetBird ${{ needs.check.outputs.tag }}'
+          generate_release_notes: true
+          files: |
+            artifacts/release/*.apk
+            artifacts/release/netbird-feed.pub.pem
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: '${{ github.token }}'
+      - name: Publish APK feed to gh-pages
+        shell: bash
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          VERSION: '${{ needs.check.outputs.version }}'
+        run: |
+          set -euo pipefail
+
+
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+
+          if git ls-remote \
+            --exit-code \
+            --heads \
+            "$REPO_URL" \
+            "$FEED_BRANCH" >/dev/null 2>&1; then
+
+            git clone \
+              --depth 1 \
+              --branch "$FEED_BRANCH" \
+              "$REPO_URL" \
+              feed-repo
+          else
+            mkdir feed-repo
+            cd feed-repo
+
+            git init
+            git checkout --orphan "$FEED_BRANCH"
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            touch .nojekyll
+
+            git add .nojekyll
+            git commit -m "Initialize NetBird APK feed"
+
+            git remote add origin "$REPO_URL"
+            git push -u origin "$FEED_BRANCH"
+          fi
+
+
+          cd "$GITHUB_WORKSPACE/feed-repo"
+
+
+          git config user.name "github-actions[bot]"
+
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+
+          mkdir -p "$FEED_ROOT"
+
+
+          mapfile -t ACTUAL_ARCHES < <(
+            find "${GITHUB_WORKSPACE}/artifacts/feed" \
+              -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+          )
+
+          if [ "${#ACTUAL_ARCHES[@]}" -ne "${{ needs.discover.outputs.count }}" ]; then
+            echo "ERROR: Feed architecture count does not match successful build count."
+            exit 1
+          fi
+
+          for ARCH in "${ACTUAL_ARCHES[@]}"; do
+            SOURCE_DIR="${GITHUB_WORKSPACE}/artifacts/feed/${ARCH}"
+            DEST_DIR="${FEED_ROOT}/${ARCH}"
+
+            test -s "${SOURCE_DIR}/packages.adb"
+            test -s "${SOURCE_DIR}/netbird-feed.pub.pem"
+            test "$(find "$SOURCE_DIR" -maxdepth 1 -type f -name 'netbird-*.apk' | wc -l)" -eq 1
+
+            rm -rf "$DEST_DIR"
+            mkdir -p "$DEST_DIR"
+            cp "${SOURCE_DIR}/"*.apk "$DEST_DIR/"
+            cp "${SOURCE_DIR}/packages.adb" "$DEST_DIR/packages.adb"
+          done
+
+          FIRST_ARCH="${ACTUAL_ARCHES[0]}"
+          cp \
+            "${GITHUB_WORKSPACE}/artifacts/feed/${FIRST_ARCH}/netbird-feed.pub.pem" \
+            netbird-feed.pub.pem
+
+          cat > README.md <<EOF
+
+          # NetBird OpenWrt APK feed
+
+
+          OpenWrt: ${OPENWRT_VERSION}
+
+          NetBird: ${VERSION}
+
+
+          Add the public key:
+
+
+          https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${FEED_BRANCH}/netbird-feed.pub.pem
+
+
+          Repository URL:
+
+
+          https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${FEED_BRANCH}/${FEED_ROOT}/<ARCH>/packages.adb
+
+          EOF
+
+
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "NetBird ${VERSION}"
+            git push origin "$FEED_BRANCH"
+          else
+            echo "Feed is already up to date."
+          fi
+      - name: Write OpenWrt repository instructions
+        shell: bash
+        env:
+          VERSION: '${{ needs.check.outputs.version }}'
+        run: |
+          set -euo pipefail
+
+
+          BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${FEED_BRANCH}/${FEED_ROOT}"
+
+          KEY="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${FEED_BRANCH}/netbird-feed.pub.pem"
+
+
+          {
+            echo "## NetBird OpenWrt APK feed"
+            echo
+            echo "NetBird ${VERSION}"
+            echo
+            echo "### Install trust key once"
+            echo
+            echo '```sh'
+            echo "wget -qO /etc/apk/keys/netbird-feed.pem ${KEY}"
+            echo '```'
+            echo
+            echo "### Add repository"
+            echo
+            echo '```sh'
+            echo "echo '${BASE}/<ARCH>/packages.adb' > /etc/apk/repositories.d/netbird.list"
+            echo 'apk update'
+            echo 'apk add netbird'
+            echo '```'
+            echo
+            echo "### Update NetBird"
+            echo
+            echo '```sh'
+            echo 'apk update'
+            echo 'apk upgrade netbird'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
