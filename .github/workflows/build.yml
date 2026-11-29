@@ -26,9 +26,10 @@ jobs:
       - name: Mask runner home path
         shell: bash
         run: |
-            if [[ -n "${HOME:-}" ]]; then
-                echo "::add-mask::$HOME"
-            fi
+          # Register the runner home dynamically; do not expose a username/path in YAML.
+          if [[ -n "${HOME:-}" ]]; then
+            echo "::add-mask::$HOME"
+          fi
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -81,8 +82,8 @@ jobs:
           echo "Checking latest stable NetBird release..."
           RELEASE_JSON="$(curl -fsSL --retry 5 --retry-delay 2 \
             -H 'Accept: application/vnd.github+json' \
-            -H 'X-GitHub-Api-Version: 2022-11-28' \
             -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
             https://api.github.com/repos/netbirdio/netbird/releases/latest)"
 
           UPSTREAM_TAG="$(jq -er '.tag_name' <<< "$RELEASE_JSON")"
@@ -163,9 +164,10 @@ jobs:
       - name: Mask runner home path
         shell: bash
         run: |
-            if [[ -n "${HOME:-}" ]]; then
-                echo "::add-mask::$HOME"
-            fi
+          # Register the runner home dynamically; do not expose a username/path in YAML.
+          if [[ -n "${HOME:-}" ]]; then
+            echo "::add-mask::$HOME"
+          fi
 
       - name: Checkout workflow branch
         uses: actions/checkout@v6
@@ -228,9 +230,10 @@ jobs:
       - name: Mask runner home path
         shell: bash
         run: |
-            if [[ -n "${HOME:-}" ]]; then
-                echo "::add-mask::$HOME"
-            fi
+          # Register the runner home dynamically; do not expose a username/path in YAML.
+          if [[ -n "${HOME:-}" ]]; then
+            echo "::add-mask::$HOME"
+          fi
 
       - name: Discover supported package architectures
         id: arch
@@ -302,9 +305,10 @@ jobs:
       - name: Mask runner home path
         shell: bash
         run: |
-            if [[ -n "${HOME:-}" ]]; then
-                echo "::add-mask::$HOME"
-            fi
+          # Register the runner home dynamically; do not expose a username/path in YAML.
+          if [[ -n "${HOME:-}" ]]; then
+            echo "::add-mask::$HOME"
+          fi
 
       - name: Check runner
         shell: bash
@@ -455,11 +459,19 @@ jobs:
             exit 1
           fi
 
-          mkdir -p release "feed/${PACKAGE_ARCH}" metadata
+          # Keep each SDK selector in its own artifact subtree. Different SDK
+          # selectors can resolve to the same APK package architecture; merging
+          # flat paths would silently overwrite one build with another.
+          OUT_ROOT="${GITHUB_WORKSPACE}/matrix-output/${REQUESTED_ARCH}"
+          mkdir -p \
+            "${OUT_ROOT}/release" \
+            "${OUT_ROOT}/feed/${PACKAGE_ARCH}" \
+            "${OUT_ROOT}/metadata"
 
-          cp "$PACKAGE" "release/netbird-${VERSION}-${PACKAGE_ARCH}.apk"
-          cp "$PACKAGE" "feed/${PACKAGE_ARCH}/"
-          cp "$INDEX" "feed/${PACKAGE_ARCH}/packages.adb"
+          cp "$PACKAGE" \
+            "${OUT_ROOT}/release/netbird-${VERSION}-${REQUESTED_ARCH}.apk"
+          cp "$PACKAGE" "${OUT_ROOT}/feed/${PACKAGE_ARCH}/"
+          cp "$INDEX" "${OUT_ROOT}/feed/${PACKAGE_ARCH}/packages.adb"
 
           KEY_FILE="$(mktemp)"
           trap 'rm -f "$KEY_FILE"' EXIT
@@ -467,29 +479,23 @@ jobs:
           chmod 600 "$KEY_FILE"
 
           openssl pkey -in "$KEY_FILE" -pubout \
-            -out "feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
+            -out "${OUT_ROOT}/feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
 
-          # This mapping lets the release job verify that every matrix entry
-          # produced one unique package architecture, even when SDK naming
-          # differs from the package repository's architecture identifier.
-          printf '%s\n' "$PACKAGE_ARCH" > "metadata/${REQUESTED_ARCH}.txt"
+          printf '%s\n' "$PACKAGE_ARCH" > "${OUT_ROOT}/metadata/package-arch.txt"
 
           echo "Requested SDK architecture: ${REQUESTED_ARCH}"
           echo "Actual APK architecture:    ${PACKAGE_ARCH}"
           echo "Collected package:          ${PACKAGE}"
           echo "Collected index:            ${INDEX}"
           ls -lh \
-            "release/netbird-${VERSION}-${PACKAGE_ARCH}.apk" \
-            "feed/${PACKAGE_ARCH}/packages.adb" \
-            "feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
+            "${OUT_ROOT}/release/netbird-${VERSION}-${REQUESTED_ARCH}.apk" \
+            "${OUT_ROOT}/feed/${PACKAGE_ARCH}/packages.adb" \
+            "${OUT_ROOT}/feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
           name: 'netbird-feed-${{ matrix.arch }}'
-          path: |
-            release/*.apk
-            feed/**
-            metadata/*.txt
+          path: matrix-output/**
           if-no-files-found: error
           retention-days: 7
   release:
@@ -507,9 +513,10 @@ jobs:
       - name: Mask runner home path
         shell: bash
         run: |
-            if [[ -n "${HOME:-}" ]]; then
-                echo "::add-mask::$HOME"
-            fi
+          # Register the runner home dynamically; do not expose a username/path in YAML.
+          if [[ -n "${HOME:-}" ]]; then
+            echo "::add-mask::$HOME"
+          fi
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -521,56 +528,114 @@ jobs:
           pattern: netbird-feed-*
           path: artifacts
           merge-multiple: true
-      - name: Verify all architecture builds
+      - name: Verify and aggregate package architectures
         shell: bash
+        env:
+          VERSION: '${{ needs.check.outputs.version }}'
         run: |
           set -euo pipefail
 
-          EXPECTED="${{ needs.discover.outputs.count }}"
-          FOUND_APKS="$(find artifacts/release -maxdepth 1 -type f -name '*.apk' | wc -l)"
-          FOUND_MAPS="$(find artifacts/metadata -maxdepth 1 -type f -name '*.txt' | wc -l)"
+          EXPECTED_BUILDS="${{ needs.discover.outputs.count }}"
+          mapfile -t REQUESTED_ARCHES < <(
+            find artifacts/matrix-output -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+          )
 
-          echo "Expected matrix builds: $EXPECTED"
-          echo "Collected APK files:    $FOUND_APKS"
-          echo "Architecture mappings:  $FOUND_MAPS"
+          echo "Expected SDK builds: ${EXPECTED_BUILDS}"
+          echo "Downloaded SDK build outputs: ${#REQUESTED_ARCHES[@]}"
 
-          if [ "$FOUND_APKS" -ne "$EXPECTED" ] || [ "$FOUND_MAPS" -ne "$EXPECTED" ]; then
-            echo "ERROR: One or more matrix builds did not produce a package."
+          if [ "${#REQUESTED_ARCHES[@]}" -ne "$EXPECTED_BUILDS" ]; then
+            echo "ERROR: Missing one or more SDK build artifacts."
+            printf 'Downloaded selectors:\n'
+            printf ' - %s\n' "${REQUESTED_ARCHES[@]}"
             find artifacts -type f -print | sort
             exit 1
           fi
+
+          # Aggregate by the package architecture reported by each SDK.
+          # Several SDK selectors may legitimately map to one APK architecture.
+          mkdir -p artifacts/release artifacts/feed
+          declare -A SEEN_ARCHES=()
+          UNIQUE_COUNT=0
+
+          for REQUESTED_ARCH in "${REQUESTED_ARCHES[@]}"; do
+            ROOT="artifacts/matrix-output/${REQUESTED_ARCH}"
+            MAP_FILE="${ROOT}/metadata/package-arch.txt"
+
+            if [ ! -s "$MAP_FILE" ]; then
+              echo "ERROR: Missing package architecture mapping for ${REQUESTED_ARCH}."
+              exit 1
+            fi
+
+            PACKAGE_ARCH="$(tr -d '\r\n' < "$MAP_FILE")"
+            if [ -z "$PACKAGE_ARCH" ]; then
+              echo "ERROR: Empty package architecture mapping for ${REQUESTED_ARCH}."
+              exit 1
+            fi
+
+            SOURCE_FEED="${ROOT}/feed/${PACKAGE_ARCH}"
+            mapfile -t PACKAGES < <(
+              find "$SOURCE_FEED" -maxdepth 1 -type f -name 'netbird-*.apk' -print | sort
+            )
+
+            if [ "${#PACKAGES[@]}" -ne 1 ] || \
+               [ ! -s "${SOURCE_FEED}/packages.adb" ] || \
+               [ ! -s "${SOURCE_FEED}/netbird-feed.pub.pem" ]; then
+              echo "ERROR: Incomplete package feed for ${REQUESTED_ARCH} -> ${PACKAGE_ARCH}."
+              find "$ROOT" -type f -print | sort || true
+              exit 1
+            fi
+
+            PACKAGE="${PACKAGES[0]}"
+            RELEASE_PACKAGE="${ROOT}/release/netbird-${VERSION}-${REQUESTED_ARCH}.apk"
+            if [ ! -s "$RELEASE_PACKAGE" ] || ! cmp -s "$PACKAGE" "$RELEASE_PACKAGE"; then
+              echo "ERROR: Release APK does not match feed APK for ${REQUESTED_ARCH}."
+              exit 1
+            fi
+
+            if [[ -n "${SEEN_ARCHES[$PACKAGE_ARCH]+x}" ]]; then
+              EXISTING="artifacts/feed/${PACKAGE_ARCH}"
+              EXISTING_APK="$(find "$EXISTING" -maxdepth 1 -type f -name 'netbird-*.apk' -print -quit)"
+
+              if ! cmp -s "$PACKAGE" "$EXISTING_APK" || \
+                 ! cmp -s "${SOURCE_FEED}/packages.adb" "${EXISTING}/packages.adb"; then
+                echo "ERROR: SDK selectors map to ${PACKAGE_ARCH}, but produced different APK/index contents."
+                echo "Conflicting selector: ${REQUESTED_ARCH}"
+                exit 1
+              fi
+
+              echo "Duplicate package architecture ${PACKAGE_ARCH}: ${REQUESTED_ARCH} matches the already collected build."
+              continue
+            fi
+
+            SEEN_ARCHES["$PACKAGE_ARCH"]="$REQUESTED_ARCH"
+            UNIQUE_COUNT=$((UNIQUE_COUNT + 1))
+            mkdir -p "artifacts/feed/${PACKAGE_ARCH}"
+            cp "$PACKAGE" "artifacts/feed/${PACKAGE_ARCH}/"
+            cp "${SOURCE_FEED}/packages.adb" "artifacts/feed/${PACKAGE_ARCH}/packages.adb"
+            cp "${SOURCE_FEED}/netbird-feed.pub.pem" "artifacts/feed/${PACKAGE_ARCH}/netbird-feed.pub.pem"
+            cp "$PACKAGE" "artifacts/release/netbird-${VERSION}-${PACKAGE_ARCH}.apk"
+          done
 
           mapfile -t ACTUAL_ARCHES < <(
             find artifacts/feed -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
           )
 
-          if [ "${#ACTUAL_ARCHES[@]}" -ne "$EXPECTED" ]; then
-            echo "ERROR: Actual package architectures are missing or duplicated."
-            printf 'Actual architecture directories: %s\n' "${#ACTUAL_ARCHES[@]}"
-            printf ' - %s\n' "${ACTUAL_ARCHES[@]}"
-            exit 1
-          fi
-
-          # Detect two SDK selectors resolving to the same package architecture.
-          sort artifacts/metadata/*.txt | uniq -d > /tmp/duplicate-arches.txt
-          if [ -s /tmp/duplicate-arches.txt ]; then
-            echo "ERROR: Multiple SDK builds resolved to the same package architecture:"
-            cat /tmp/duplicate-arches.txt
+          FOUND_APKS="$(find artifacts/release -maxdepth 1 -type f -name '*.apk' | wc -l)"
+          if [ "${#ACTUAL_ARCHES[@]}" -ne "$UNIQUE_COUNT" ] || [ "$FOUND_APKS" -ne "$UNIQUE_COUNT" ]; then
+            echo "ERROR: Aggregated APK/feed counts do not match unique package architectures."
+            echo "Unique architectures: ${UNIQUE_COUNT}"
+            echo "Feed directories: ${#ACTUAL_ARCHES[@]}"
+            echo "Release APKs: ${FOUND_APKS}"
             exit 1
           fi
 
           for ARCH in "${ACTUAL_ARCHES[@]}"; do
             test -s "artifacts/feed/${ARCH}/packages.adb"
             test -s "artifacts/feed/${ARCH}/netbird-feed.pub.pem"
-
-            COUNT="$(find "artifacts/feed/${ARCH}" -maxdepth 1 -type f -name 'netbird-*.apk' | wc -l)"
-            if [ "$COUNT" -ne 1 ]; then
-              echo "ERROR: Expected one NetBird APK in feed/${ARCH}; found ${COUNT}."
-              exit 1
-            fi
+            test "$(find "artifacts/feed/${ARCH}" -maxdepth 1 -type f -name 'netbird-*.apk' | wc -l)" -eq 1
           done
 
-          echo "All ${EXPECTED} SDK builds produced unique, indexed APK feeds."
+          echo "All ${EXPECTED_BUILDS} SDK builds were verified; ${UNIQUE_COUNT} unique package architectures will be published."
       - name: Prepare release public key
         shell: bash
         run: |
@@ -652,8 +717,8 @@ jobs:
               -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
           )
 
-          if [ "${#ACTUAL_ARCHES[@]}" -ne "${{ needs.discover.outputs.count }}" ]; then
-            echo "ERROR: Feed architecture count does not match successful build count."
+          if [ "${#ACTUAL_ARCHES[@]}" -eq 0 ]; then
+            echo "ERROR: No verified package architectures are available to publish."
             exit 1
           fi
 
