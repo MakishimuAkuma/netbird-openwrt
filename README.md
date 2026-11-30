@@ -1,12 +1,13 @@
 # NetBird OpenWrt APK feed
 
-OpenWrt: 25.12.5
-NetBird: 0.83.1
+OpenWrt: 25.12.6
 
-Add the public key:
+NetBird: 0.84.0
+
+## Public key
 
 https://raw.githubusercontent.com/MakishimuAkuma/netbird-openwrt/gh-pages/netbird-feed.pub.pem
 
-Repository URL:
+## Repository URL
 
 https://raw.githubusercontent.com/MakishimuAkuma/netbird-openwrt/gh-pages/25.12/<ARCH>/packages.adb
