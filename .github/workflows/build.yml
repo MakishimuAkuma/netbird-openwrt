@@ -398,14 +398,41 @@ jobs:
             exit 1
           fi
 
-          if ! PKGINFO="$(tar -xOf "$PACKAGE" .PKGINFO 2>/dev/null)"; then
-            echo "ERROR: Cannot read .PKGINFO from $PACKAGE; refusing to publish an unverifiable APK."
+          # OpenWrt 25.12 uses APK v3 (ADB container), not a tar archive.
+          # Read package metadata with apk-tools from the same SDK image.
+          APK_IMAGE="${CONTAINER}:${REQUESTED_ARCH}-${OPENWRT_VERSION}"
+          echo "Reading APK v3 metadata with: ${APK_IMAGE}"
+
+          if ! APK_METADATA="$(docker run --rm \
+              --entrypoint apk \
+              -v "${PACKAGE}:/tmp/netbird.apk:ro" \
+              "$APK_IMAGE" adbdump --format json /tmp/netbird.apk)"; then
+            echo "ERROR: apk adbdump could not read APK v3 metadata."
+            echo "Image: ${APK_IMAGE}"
+            echo "Package: ${PACKAGE}"
+            echo "File signature:"
+            od -An -tx1 -N8 "$PACKAGE" || true
             exit 1
           fi
 
-          META_NAME="$(awk -F ' = ' '$1 == "pkgname" { print $2; exit }' <<< "$PKGINFO")"
-          META_VERSION="$(awk -F ' = ' '$1 == "pkgver" { print $2; exit }' <<< "$PKGINFO")"
-          META_ARCH="$(awk -F ' = ' '$1 == "arch" { print $2; exit }' <<< "$PKGINFO")"
+          if ! META_JSON="$(jq -ce '
+              if has("packages") then
+                [.packages[] | select(.name == "netbird")]
+              elif type == "array" then
+                [.[] | select(.name == "netbird")]
+              else
+                error("Unexpected apk adbdump JSON structure")
+              end
+              | if length == 1 then .[0] else error("Expected exactly one netbird package metadata record") end
+            ' <<< "$APK_METADATA")"; then
+            echo "ERROR: Could not locate exactly one netbird record in apk adbdump output."
+            echo "$APK_METADATA"
+            exit 1
+          fi
+
+          META_NAME="$(jq -er '.name' <<< "$META_JSON")"
+          META_VERSION="$(jq -er '.version' <<< "$META_JSON")"
+          META_ARCH="$(jq -er '.arch' <<< "$META_JSON")"
           EXPECTED_PKG_VERSION="${VERSION}-r${PKG_RELEASE}"
           EXPECTED_APK_NAME="netbird-${EXPECTED_PKG_VERSION}.apk"
 
@@ -426,6 +453,20 @@ jobs:
             echo "ERROR: APK arch='$META_ARCH' does not match output directory '$PACKAGE_ARCH'."
             exit 1
           fi
+
+          # Do not publish a package built for a different CPU architecture family.
+          case "${REQUESTED_ARCH}:${META_ARCH}" in
+            aarch64_*:aarch64_*|arm_*:arm_*|i386_*:i386_*|i686_*:i686_*|loongarch64_*:loongarch64_*|mips_*:mips_*|mipsel_*:mipsel_*|mips64_*:mips64_*|mips64el_*:mips64el_*|riscv64_*:riscv64_*|x86_64:x86_64)
+              ;;
+            *)
+              echo "ERROR: SDK architecture mismatch."
+              echo "Requested SDK architecture: ${REQUESTED_ARCH}"
+              echo "Actual APK architecture:    ${META_ARCH}"
+              echo "Refusing to publish a package built for a different architecture family."
+              exit 1
+              ;;
+          esac
+
           if [ "$(basename "$PACKAGE")" != "$EXPECTED_APK_NAME" ]; then
             echo "ERROR: APK filename '$(basename "$PACKAGE")' does not match its metadata '$EXPECTED_APK_NAME'."
             exit 1
