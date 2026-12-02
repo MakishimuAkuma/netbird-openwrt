@@ -4,6 +4,12 @@ name: Build NetBird
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
+    inputs:
+      repair_feed:
+        description: "Rebuild all architectures and republish the current release/feed"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -64,8 +70,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REPAIR_FEED: ${{ inputs.repair_feed }}
         run: |
           set -euo pipefail
+
+          REPAIR_FEED="${REPAIR_FEED:-false}"
 
           RELEASE_JSON="$(curl -fsSL --retry 5 --retry-delay 2 \
             -H 'Accept: application/vnd.github+json' \
@@ -117,6 +126,17 @@ jobs:
              [ "$MAKEFILE_VERSION" != "$UPSTREAM_VERSION" ]; then
             echo "WARNING: Makefile version $MAKEFILE_VERSION is newer than upstream $UPSTREAM_VERSION."
             BUILD=false
+          fi
+
+          if [ "$REPAIR_FEED" = "true" ]; then
+            if [ -n "$MAKEFILE_VERSION" ] && \
+               [ "$(printf '%s\n%s\n' "$UPSTREAM_VERSION" "$MAKEFILE_VERSION" | sort -V | tail -n1)" = "$MAKEFILE_VERSION" ] && \
+               [ "$MAKEFILE_VERSION" != "$UPSTREAM_VERSION" ]; then
+              echo "ERROR: Cannot repair feed: package Makefile version $MAKEFILE_VERSION is newer than upstream $UPSTREAM_VERSION."
+              exit 1
+            fi
+            BUILD=true
+            echo "Manual feed repair requested: rebuilding all architectures for $UPSTREAM_TAG."
           fi
 
           {
@@ -371,6 +391,46 @@ jobs:
           fi
 
           PACKAGE="${PACKAGES[0]}"
+
+          PKG_RELEASE="$(sed -n 's/^PKG_RELEASE:=//p' netbird/Makefile | head -n1)"
+          if [ -z "$PKG_RELEASE" ]; then
+            echo "ERROR: PKG_RELEASE is missing from netbird/Makefile."
+            exit 1
+          fi
+
+          if ! PKGINFO="$(tar -xOf "$PACKAGE" .PKGINFO 2>/dev/null)"; then
+            echo "ERROR: Cannot read .PKGINFO from $PACKAGE; refusing to publish an unverifiable APK."
+            exit 1
+          fi
+
+          META_NAME="$(awk -F ' = ' '$1 == "pkgname" { print $2; exit }' <<< "$PKGINFO")"
+          META_VERSION="$(awk -F ' = ' '$1 == "pkgver" { print $2; exit }' <<< "$PKGINFO")"
+          META_ARCH="$(awk -F ' = ' '$1 == "arch" { print $2; exit }' <<< "$PKGINFO")"
+          EXPECTED_PKG_VERSION="${VERSION}-r${PKG_RELEASE}"
+          EXPECTED_APK_NAME="netbird-${EXPECTED_PKG_VERSION}.apk"
+
+          echo "APK metadata:"
+          printf '  pkgname: %s\n  pkgver:  %s\n  arch:    %s\n' "$META_NAME" "$META_VERSION" "$META_ARCH"
+          echo "Expected package version: ${EXPECTED_PKG_VERSION}"
+          echo "Expected package arch:    ${PACKAGE_ARCH}"
+
+          if [ "$META_NAME" != "netbird" ]; then
+            echo "ERROR: APK pkgname is '$META_NAME', expected 'netbird'."
+            exit 1
+          fi
+          if [ "$META_VERSION" != "$EXPECTED_PKG_VERSION" ]; then
+            echo "ERROR: Stale/wrong APK detected: pkgver='$META_VERSION', expected '$EXPECTED_PKG_VERSION'."
+            exit 1
+          fi
+          if [ "$META_ARCH" != "$PACKAGE_ARCH" ]; then
+            echo "ERROR: APK arch='$META_ARCH' does not match output directory '$PACKAGE_ARCH'."
+            exit 1
+          fi
+          if [ "$(basename "$PACKAGE")" != "$EXPECTED_APK_NAME" ]; then
+            echo "ERROR: APK filename '$(basename "$PACKAGE")' does not match its metadata '$EXPECTED_APK_NAME'."
+            exit 1
+          fi
+
           INDEX="$(dirname "$PACKAGE")/packages.adb"
           if [ ! -s "$INDEX" ]; then
             INDEX="$(find "$OUTPUT_ROOT" -type f -name 'packages.adb' -print -quit)"
@@ -621,9 +681,10 @@ jobs:
             "artifacts/feed/${FIRST_ARCH}/netbird-feed.pub.pem" \
             artifacts/release/netbird-feed.pub.pem
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          overwrite_files: true
           tag_name: ${{ needs.check.outputs.tag }}
           name: NetBird ${{ needs.check.outputs.tag }}
           generate_release_notes: true
