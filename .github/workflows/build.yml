@@ -14,6 +14,10 @@ name: Build NetBird
 permissions:
   contents: write
 
+concurrency:
+  group: netbird-openwrt-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   OPENWRT_VERSION: 25.12.6
   CONTAINER: ghcr.io/openwrt/sdk
@@ -76,38 +80,55 @@ jobs:
 
           REPAIR_FEED="${REPAIR_FEED:-false}"
 
-          RELEASE_JSON="$(curl -fsSL --retry 5 --retry-delay 2 \
-            -H 'Accept: application/vnd.github+json' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H 'X-GitHub-Api-Version: 2022-11-28' \
-            https://api.github.com/repos/netbirdio/netbird/releases/latest)"
-
-          UPSTREAM_TAG="$(jq -er '.tag_name' <<< "$RELEASE_JSON")"
-          if ! [[ "$UPSTREAM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "ERROR: Unexpected NetBird stable release tag: $UPSTREAM_TAG"
+          if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
+            echo "ERROR: This workflow must run from a branch, not a tag."
             exit 1
           fi
 
+          latest_stable_tag() {
+            local repo="$1"
+            local api_json tag tags
+
+            if api_json="$(curl -fsSL --retry 3 --retry-delay 2 \
+                -H 'Accept: application/vnd.github+json' \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H 'X-GitHub-Api-Version: 2022-11-28' \
+                "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null)" &&
+               tag="$(jq -er '.tag_name' <<< "$api_json" 2>/dev/null)" &&
+               [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              printf '%s\n' "$tag"
+              return 0
+            fi
+
+            echo "WARNING: GitHub Releases API unavailable for ${repo}; falling back to stable Git tags." >&2
+            tags="$(git ls-remote --tags --refs "https://github.com/${repo}.git" 2>/dev/null || true)"
+            tag="$(awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ {
+              sub(/^refs\/tags\//, "", $2); print $2
+            }' <<< "$tags" | sort -V | tail -n1)"
+
+            if [ -z "$tag" ]; then
+              echo "ERROR: Could not determine a stable release tag for ${repo}." >&2
+              return 1
+            fi
+            printf '%s\n' "$tag"
+          }
+
+          UPSTREAM_TAG="$(latest_stable_tag netbirdio/netbird)"
           UPSTREAM_VERSION="${UPSTREAM_TAG#v}"
           echo "Latest stable NetBird release: $UPSTREAM_TAG"
 
-          CURRENT_TAG="$(curl -fsSL --retry 5 --retry-delay 2 \
-            -H 'Accept: application/vnd.github+json' \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" |
-            jq -r '.tag_name // ""')"
+          CURRENT_TAG=""
+          if CURRENT_TAG="$(latest_stable_tag "$GITHUB_REPOSITORY")"; then
+            :
+          else
+            CURRENT_TAG=""
+          fi
 
           BUILD=false
           if [ -z "$CURRENT_TAG" ]; then
             BUILD=true
             echo "No previous package release found; initial build is required."
           else
-            if ! [[ "$CURRENT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "ERROR: Unexpected latest package release tag: $CURRENT_TAG"
-              exit 1
-            fi
-
             CURRENT_VERSION="${CURRENT_TAG#v}"
             echo "Latest package release: $CURRENT_TAG"
 
@@ -398,35 +419,47 @@ jobs:
             exit 1
           fi
 
-          # OpenWrt 25.12 uses APK v3 (ADB container), not a tar archive.
-          # Read package metadata with apk-tools from the same SDK image.
-          APK_IMAGE="${CONTAINER}:${REQUESTED_ARCH}-${OPENWRT_VERSION}"
-          echo "Reading APK v3 metadata with: ${APK_IMAGE}"
+          # OpenWrt 25.12 uses APK v3 (ADB), not a tar archive.
+          # The OpenWrt SDK image does not contain apk-tools; use Alpine 3.23.
+          APK_TOOLS_IMAGE="alpine:3.23"
+          echo "Reading APK v3 metadata with: ${APK_TOOLS_IMAGE}"
+
+          if ! APK_TOOLS_VERSION="$(docker run --rm \
+              --entrypoint apk \
+              "$APK_TOOLS_IMAGE" --version 2>&1)"; then
+            echo "ERROR: Could not start apk-tools container: ${APK_TOOLS_IMAGE}"
+            exit 1
+          fi
+          echo "apk-tools: ${APK_TOOLS_VERSION}"
+          if ! grep -qE '^apk-tools 3\.' <<< "$APK_TOOLS_VERSION"; then
+            echo "ERROR: apk-tools 3.x is required for OpenWrt APK v3 metadata."
+            exit 1
+          fi
 
           if ! APK_METADATA="$(docker run --rm \
               --entrypoint apk \
               -v "${PACKAGE}:/tmp/netbird.apk:ro" \
-              "$APK_IMAGE" adbdump --format json /tmp/netbird.apk)"; then
+              "$APK_TOOLS_IMAGE" adbdump --format json /tmp/netbird.apk)"; then
             echo "ERROR: apk adbdump could not read APK v3 metadata."
-            echo "Image: ${APK_IMAGE}"
+            echo "Image: ${APK_TOOLS_IMAGE}"
             echo "Package: ${PACKAGE}"
             echo "File signature:"
             od -An -tx1 -N8 "$PACKAGE" || true
             exit 1
           fi
 
+          # apk adbdump emits a package object with metadata nested in .info.
           if ! META_JSON="$(jq -ce '
-              if has("packages") then
-                [.packages[] | select(.name == "netbird")]
-              elif type == "array" then
-                [.[] | select(.name == "netbird")]
-              else
-                error("Unexpected apk adbdump JSON structure")
+              if (.info | type) == "object" then .info
+              else error("Expected .info object in apk adbdump output")
               end
-              | if length == 1 then .[0] else error("Expected exactly one netbird package metadata record") end
+              | if .name == "netbird" then .
+                else error("APK metadata name is not netbird")
+                end
             ' <<< "$APK_METADATA")"; then
-            echo "ERROR: Could not locate exactly one netbird record in apk adbdump output."
-            echo "$APK_METADATA"
+            echo "ERROR: Could not parse NetBird metadata from apk adbdump output."
+            echo "adbdump JSON:"
+            jq . <<< "$APK_METADATA" || printf '%s\n' "$APK_METADATA"
             exit 1
           fi
 
