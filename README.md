@@ -2,7 +2,7 @@
 
 OpenWrt: 25.12.6
 
-NetBird: 0.85.0
+NetBird: 0.85.1
 
 ## Public key
 
