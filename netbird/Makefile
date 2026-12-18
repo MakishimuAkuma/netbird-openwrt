@@ -1,12 +1,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=netbird
-PKG_VERSION:=0.85.1
+PKG_VERSION:=0.85.2
 PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
-PKG_SOURCE_URL:=https://codeload.github.com/netbirdio/netbird/tar.gz/v0.85.1?
-PKG_HASH:=e4c124d1c9f3625cdb6606bb682a428cb14c1e216024588e9255b388a67fdb70
+PKG_SOURCE_URL:=https://codeload.github.com/netbirdio/netbird/tar.gz/v0.85.2?
+PKG_HASH:=fb661f07545b665e54d50e1f970b3bafa2162f67c0e820f928117b9a28028ff6
 
 PKG_MAINTAINER:=Wesley Gimenes <wehagy@proton.me>
 PKG_LICENSE:=BSD-3-Clause
